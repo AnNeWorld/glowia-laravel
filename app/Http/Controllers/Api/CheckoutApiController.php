@@ -1,0 +1,410 @@
+<?php
+
+namespace App\Http\Controllers\Api;
+
+use App\Http\Controllers\Controller;
+use App\Models\Cart;
+use App\Models\CustomerAddress;
+use App\Models\Order;
+use App\Models\OrderItem;
+use App\Models\PaymentGatewaySetting;
+use App\Models\PaymentTransaction;
+use App\Models\Product;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
+
+class CheckoutApiController extends Controller
+{
+    /* ---------------- helpers ---------------- */
+
+    private function rzp(): array
+    {
+        $db = PaymentGatewaySetting::config('razorpay');
+
+        if (!empty($db['key']) && !empty($db['secret'])) {
+            return ['key' => (string) $db['key'], 'secret' => (string) $db['secret'], 'enabled' => (bool) ($db['enabled'] ?? false)];
+        }
+
+        return [
+            'key'     => (string) config('services.razorpay.key'),
+            'secret'  => (string) config('services.razorpay.secret'),
+            'enabled' => true,
+        ];
+    }
+
+    private function rzpHttp()
+    {
+        $c    = $this->rzp();
+        $http = Http::withBasicAuth($c['key'], $c['secret'])->timeout(30);
+        return app()->environment('local') ? $http->withoutVerifying() : $http;
+    }
+
+    private function unitPrice(Product $p): float
+    {
+        $sell = (float) $p->selling_price;
+        $disc = (float) $p->discount_price;
+        return ($disc > 0 && $disc < $sell) ? $disc : $sell;
+    }
+
+    private function rules(string $methods): array
+    {
+        return [
+            'buy_now_product_id' => 'nullable|integer',
+            'qty'                => 'nullable|integer|min:1|max:10',
+            'address_id'         => 'nullable|integer',
+            'full_name'          => 'required_without:address_id',
+            'phone'              => 'required_without:address_id',
+            'email'              => 'required|email',
+            'pincode'            => 'required_without:address_id',
+            'state'              => 'required_without:address_id',
+            'city'               => 'required_without:address_id',
+            'address'            => 'required_without:address_id',
+            'payment_method'     => 'required|in:' . $methods,
+        ];
+    }
+
+    private function fail(string $msg, int $code = 422)
+    {
+        return response()->json(['status' => false, 'success' => false, 'message' => $msg], $code);
+    }
+
+    /** Lines: buy-now ho to sirf ek product, warna app ka cart. Error ho to string return. */
+    private function lines(Request $r)
+    {
+        $out = [];
+
+        if ($r->filled('buy_now_product_id')) {
+            $p = Product::find($r->buy_now_product_id);
+            if (!$p) return 'Product not found';
+            $out[] = ['product' => $p, 'qty' => max(1, min((int) $r->input('qty', 1), 10)), 'price' => $this->unitPrice($p)];
+        } else {
+            $cart = Cart::with('items')->where('session_id', 'app-' . $r->user()->id)->first();
+            if (!$cart || $cart->items->isEmpty()) return 'Cart is empty';
+
+            foreach ($cart->items as $it) {
+                $p = Product::find($it->product_id);
+                if ($p) $out[] = ['product' => $p, 'qty' => (int) $it->qty, 'price' => $this->unitPrice($p)];
+            }
+        }
+
+        if (!$out) return 'Cart is empty';
+
+        foreach ($out as $l) {
+            $left = (int) $l['product']->stock_qty;
+            $name = $l['product']->name;
+            if ($left <= 0)          return "{$name} out of stock hai";
+            if ($l['qty'] > $left)   return "{$name}: sirf {$left} piece available hai";
+        }
+
+        return $out;
+    }
+
+    private function subtotal(array $lines): float
+    {
+        return (float) collect($lines)->sum(fn ($l) => $l['price'] * $l['qty']);
+    }
+
+    private function address(Request $r): ?array
+    {
+        if ($r->filled('address_id')) {
+            $a = CustomerAddress::where('customer_id', $r->user()->id)->find($r->address_id);
+            return $a ? [
+                'full_name' => $a->full_name, 'phone' => $a->phone, 'pincode' => $a->pincode,
+                'state' => $a->state, 'city' => $a->city, 'address' => $a->address,
+            ] : null;
+        }
+
+        return $r->only(['full_name', 'phone', 'pincode', 'state', 'city', 'address']);
+    }
+
+    /** Order + items + stock reduce, ek transaction me. Stock kam pada to RuntimeException. */
+    private function createOrder($customer, array $lines, array $addr, string $email, string $method, ?string $paidRef): Order
+    {
+        $subtotal = $this->subtotal($lines);
+
+        return DB::transaction(function () use ($customer, $lines, $addr, $email, $method, $paidRef, $subtotal) {
+            $order = Order::create([
+                'customer_id'     => $customer->id,
+                'first_name'      => $addr['full_name'],
+                'last_name'       => '',
+                'email'           => $email,
+                'phone'           => $addr['phone'],
+                'address_line_1'  => $addr['address'],
+                'address_line_2'  => '',
+                'city'            => $addr['city'],
+                'state'           => $addr['state'],
+                'country'         => 'India',
+                'pincode'         => $addr['pincode'],
+                'delivery_note'   => '',
+                'payment_method'  => $method,
+                'transaction_id'  => $paidRef ?? '',
+                'subtotal'        => $subtotal,
+                'shipping_charge' => 0,
+                'discount'        => 0,
+                'gst'             => 0,
+                'total_amount'    => $subtotal,
+                'coupon_code'     => '',
+                'order_status'    => 'pending',
+                'payment_status'  => $method === 'ONLINE' ? 'paid' : 'pending',
+            ]);
+
+            $order->order_id = 'GJ-' . str_pad($order->id, 4, '0', STR_PAD_LEFT);
+            $order->save();
+
+            foreach ($lines as $l) {
+                OrderItem::create([
+                    'order_id'      => $order->id,
+                    'product_id'    => $l['product']->id,
+                    'product_name'  => $l['product']->name,
+                    'product_image' => !empty($l['product']->images) ? $l['product']->images[0] : null,
+                    'price'         => $l['price'],
+                    'qty'           => $l['qty'],
+                    'total_price'   => $l['price'] * $l['qty'],
+                ]);
+            }
+
+            $order->reduceStock();
+
+            return $order;
+        });
+    }
+
+    /** Order ke baad: mails + cart clear (buy-now me cart nahi chhuate) */
+    private function finalize(Request $r, Order $order, string $email)
+    {
+        // Mail blades me $cart->items use hota hai; OrderItem ke columns CartItem jaise hi hain
+        $cart = (object) ['items' => OrderItem::where('order_id', $order->id)->get()];
+
+        try {
+            Mail::send('emails.customer-order', ['order' => $order, 'cart' => $cart],
+                fn ($m) => $m->to($email)->subject('Your Order Has Been Placed'));
+        } catch (\Throwable $e) {
+            Log::error('Customer order mail failed: ' . $e->getMessage());
+        }
+
+        try {
+            Mail::send('emails.admin-order', ['order' => $order, 'cart' => $cart],
+                fn ($m) => $m->to('glowiajewels@gmail.com')->subject('New Order Received'));
+        } catch (\Throwable $e) {
+            Log::error('Admin order mail failed: ' . $e->getMessage());
+        }
+
+        if (!$r->filled('buy_now_product_id')) {
+            $c = Cart::where('session_id', 'app-' . $r->user()->id)->first();
+            if ($c) { $c->items()->delete(); $c->delete(); }
+        }
+
+        return response()->json([
+            'status'   => true,
+            'success'  => true,
+            'message'  => 'Order placed successfully',
+            'order_id' => $order->order_id,
+            'amount'   => number_format((float) $order->total_amount, 2),
+            'payment'  => $order->payment_method,
+        ]);
+    }
+
+    private function refund(string $paymentId, float $amount): bool
+    {
+        try {
+            $res = $this->rzpHttp()->post("https://api.razorpay.com/v1/payments/{$paymentId}/refund", [
+                'amount' => (int) round($amount * 100),
+            ]);
+            return $res->successful();
+        } catch (\Throwable $e) {
+            Log::error('Razorpay refund exception: ' . $e->getMessage());
+            return false;
+        }
+    }
+
+    /* ---------------- ENDPOINTS ---------------- */
+
+    // GET /checkout/summary?buy_now_product_id=&qty=
+    public function summary(Request $r)
+    {
+        $lines = $this->lines($r);
+        if (is_string($lines)) return $this->fail($lines);
+
+        $addresses = CustomerAddress::where('customer_id', $r->user()->id)
+            ->orderByDesc('is_default')->latest()->get();
+
+        return response()->json([
+            'success'   => true,
+            'items'     => collect($lines)->map(fn ($l) => [
+                'product_id' => $l['product']->id,
+                'name'       => $l['product']->name,
+                'image'      => data_get($l['product'], 'image_urls.0'),
+                'price'      => $l['price'],
+                'quantity'   => $l['qty'],
+                'line_total' => round($l['price'] * $l['qty'], 2),
+            ])->values(),
+            'subtotal'  => round($this->subtotal($lines), 2),
+            'addresses' => $addresses,
+            'email'     => $r->user()->email,
+            'online_enabled' => $this->rzp()['enabled'] && $this->rzp()['key'] !== '',
+        ]);
+    }
+
+    // POST /checkout/place  (COD)
+    public function place(Request $r)
+    {
+        $r->validate($this->rules('COD'));
+
+        $lines = $this->lines($r);
+        if (is_string($lines)) return $this->fail($lines);
+
+        $addr = $this->address($r);
+        if (!$addr) return $this->fail('Selected address not found');
+
+        try {
+            $order = $this->createOrder($r->user(), $lines, $addr, $r->email, 'COD', null);
+        } catch (\RuntimeException $e) {
+            return $this->fail($e->getMessage());
+        } catch (\Throwable $e) {
+            Log::error('App order failed: ' . $e->getMessage());
+            return $this->fail('Order place nahi ho paya, dobara try karo', 500);
+        }
+
+        return $this->finalize($r, $order, $r->email);
+    }
+
+    // POST /checkout/razorpay-order
+    public function razorpayOrder(Request $r)
+    {
+        $r->validate($this->rules('ONLINE'));
+
+        $cfg = $this->rzp();
+        if (!$cfg['enabled'] || $cfg['key'] === '' || $cfg['secret'] === '') {
+            return $this->fail('Online payment abhi available nahi hai, COD choose karo');
+        }
+
+        $lines = $this->lines($r);
+        if (is_string($lines)) return $this->fail($lines);
+
+        if (!$this->address($r)) return $this->fail('Selected address not found');
+
+        $subtotal = $this->subtotal($lines);
+        $paise    = (int) round($subtotal * 100);
+        if ($paise < 100) return $this->fail('Invalid order amount');
+
+        try {
+            $res = $this->rzpHttp()->post('https://api.razorpay.com/v1/orders', [
+                'amount'   => $paise,
+                'currency' => 'INR',
+                'receipt'  => 'GJ-' . substr(md5(uniqid('', true)), 0, 12),
+                'notes'    => ['customer_id' => (string) $r->user()->id],
+            ]);
+        } catch (\Throwable $e) {
+            return $this->fail('Razorpay connect error', 500);
+        }
+
+        if (!$res->successful()) {
+            Log::error('Razorpay order failed', ['body' => $res->body()]);
+            return $this->fail('Razorpay error: ' . ($res->json('error.description') ?? 'unknown'), 500);
+        }
+
+        $rzpOrderId = $res->json('id');
+
+        Cache::put('rzp_app_' . $rzpOrderId, [
+            'customer_id' => $r->user()->id,
+            'amount'      => $subtotal,
+            'form'        => $r->only([
+                'buy_now_product_id', 'qty', 'address_id', 'full_name', 'phone',
+                'email', 'pincode', 'state', 'city', 'address',
+            ]),
+        ], now()->addHours(3));
+
+        return response()->json([
+            'status'   => true,
+            'key'      => $cfg['key'],
+            'order_id' => $rzpOrderId,
+            'amount'   => $paise,
+            'email'    => $r->email,
+            'contact'  => $r->phone,
+        ]);
+    }
+
+    // POST /checkout/razorpay-verify
+    public function razorpayVerify(Request $r)
+    {
+        $r->validate([
+            'rzp_order_id'   => 'required|string',
+            'rzp_payment_id' => 'required|string',
+            'rzp_signature'  => 'required|string',
+        ]);
+
+        $orderId = $r->rzp_order_id;
+        $payId   = $r->rzp_payment_id;
+        $pending = Cache::get('rzp_app_' . $orderId);
+
+        if (!$pending || (string) $pending['customer_id'] !== (string) $r->user()->id) {
+            return $this->fail('Payment verify nahi ho paya. Support se contact karo. Ref: ' . $orderId);
+        }
+
+        $expected = hash_hmac('sha256', $orderId . '|' . $payId, $this->rzp()['secret']);
+        if (!hash_equals($expected, (string) $r->rzp_signature)) {
+            Log::warning('Razorpay app signature mismatch', ['rzp_order' => $orderId]);
+            return $this->fail('Payment verify nahi ho paya. Support se contact karo. Ref: ' . $orderId);
+        }
+
+        // Dobara verify (retry) par duplicate order nahi
+        if ($existing = Order::where('transaction_id', $payId)->first()) {
+            Cache::forget('rzp_app_' . $orderId);
+            return response()->json(['status' => true, 'success' => true, 'message' => 'Order already placed', 'order_id' => $existing->order_id]);
+        }
+
+        // Form server me saved hai, client ka data trust nahi
+        $r->merge($pending['form']);
+        $email = (string) $pending['form']['email'];
+
+        $lines = $this->lines($r);
+        $addr  = $this->address($r);
+
+        $problem = is_string($lines) ? $lines : (!$addr ? 'Selected address not found' : null);
+
+        if (!$problem && abs($this->subtotal($lines) - (float) $pending['amount']) >= 0.01) {
+            $problem = 'Cart ka amount payment se match nahi hua.';
+        }
+
+        if (!$problem) {
+            try {
+                $order = $this->createOrder($r->user(), $lines, $addr, $email, 'ONLINE', $payId);
+            } catch (\RuntimeException $e) {
+                $problem = $e->getMessage();
+            } catch (\Throwable $e) {
+                Log::error('App paid order failed: ' . $e->getMessage());
+                $problem = 'Order place nahi ho paya.';
+            }
+        }
+
+        // Paisa kat gaya par order nahi bana -> auto refund
+        if ($problem) {
+            $problem .= $this->refund($payId, (float) $pending['amount'])
+                ? ' Aapka payment refund kar diya gaya hai (5-7 working days).'
+                : ' Aapka payment ho chuka hai (Ref: ' . $payId . '), refund ke liye support se contact karo.';
+            Cache::forget('rzp_app_' . $orderId);
+            return $this->fail($problem);
+        }
+
+        try {
+            PaymentTransaction::updateOrCreate(
+                ['gateway' => 'razorpay', 'gateway_order_id' => $orderId],
+                [
+                    'order_id' => $order->id, 'customer_id' => $r->user()->id,
+                    'amount' => $order->total_amount, 'status' => 'charged',
+                    'txn_id' => $payId, 'message' => 'Payment successful',
+                ]
+            );
+        } catch (\Throwable $e) {
+            Log::error('payment_transactions link failed: ' . $e->getMessage());
+        }
+
+        Cache::forget('rzp_app_' . $orderId);
+
+        return $this->finalize($r, $order, $email);
+    }
+}
