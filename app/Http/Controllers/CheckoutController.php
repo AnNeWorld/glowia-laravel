@@ -59,10 +59,13 @@ class CheckoutController extends Controller
                     'mode'    => $db['mode'] ?? 'test',
                 ];
             } else {
+                $key    = trim((string) (config('services.razorpay.key') ?: env('RAZORPAY_KEY')));
+                $secret = trim((string) (config('services.razorpay.secret') ?: env('RAZORPAY_SECRET')));
+
                 $this->rzpCfg = [
-                    'key'     => (string) (env('RAZORPAY_KEY') ?: config('services.razorpay.key')),
-                    'secret'  => (string) (env('RAZORPAY_SECRET') ?: config('services.razorpay.secret')),
-                    'enabled' => true,
+                    'key'     => $key,
+                    'secret'  => $secret,
+                    'enabled' => $key !== '' && $secret !== '',
                     'mode'    => 'env',
                 ];
             }

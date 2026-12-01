@@ -179,11 +179,19 @@ class OrderController extends Controller
         $shipWarning = null;
 
         if ($request->order_status === 'confirmed' && empty($order->tracking_number)) {
+            $shipRes = app(ShiprocketService::class)->shipSafely($order);
+            if (empty($shipRes['success']) && empty($shipRes['skipped']) && !empty($shipRes['error'])) {
+                $shipWarning = $shipRes['error'];
+            }
+            $order->refresh();
+        }
+
+        if ($request->order_status === 'cancelled' && (!empty($order->shiprocket_order_id) || !empty($order->tracking_number))) {
             try {
-                app(ShiprocketService::class)->ship($order);
+                app(ShiprocketService::class)->cancelShipment($order, $request->remark);
                 $order->refresh();
             } catch (\Throwable $e) {
-                Log::error('Shiprocket failed for order ' . $order->id . ': ' . $e->getMessage());
+                Log::warning('Shiprocket cancel failed for order ' . $order->id . ': ' . $e->getMessage());
                 $shipWarning = $e->getMessage();
             }
         }

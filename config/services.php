@@ -56,9 +56,14 @@ return [
 ],
 
 'shiprocket' => [
-    'email'    => env('SHIPROCKET_EMAIL'),
-    'password' => env('SHIPROCKET_PASSWORD'),
-    'pickup'   => env('SHIPROCKET_PICKUP_LOCATION', 'Primary'),
+    'enabled'        => filter_var(env('SHIPROCKET_ENABLED', false), FILTER_VALIDATE_BOOL),
+    'mode'           => strtolower((string) env('SHIPROCKET_MODE', 'demo')),
+    'email'          => env('SHIPROCKET_EMAIL'),
+    'password'       => env('SHIPROCKET_PASSWORD'),
+    'pickup'         => env('SHIPROCKET_PICKUP_LOCATION') ?: 'Primary',
+    'pickup_pincode' => env('SHIPROCKET_PICKUP_PINCODE'),
+    'base_url'       => rtrim((string) env('SHIPROCKET_BASE_URL', 'https://apiv2.shiprocket.in/v1/external'), '/'),
+    'webhook_secret' => env('SHIPROCKET_WEBHOOK_SECRET'),
 ],
 
 ];
